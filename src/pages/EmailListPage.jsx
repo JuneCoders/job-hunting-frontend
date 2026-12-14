@@ -15,9 +15,20 @@ import {
 const API = import.meta.env.VITE_API_URL;
 const PAGE_SIZE = 20;
 
-/**
- * status: "Not Applied" | "Applied"
- */
+// Detect mobile / tablet (iOS, Android, iPadOS)
+function isMobileDevice() {
+  if (typeof navigator === "undefined") return false;
+  const ua = navigator.userAgent || navigator.vendor || window.opera || "";
+  return (
+    /Android/i.test(ua) ||
+    /iPhone|iPad|iPod/i.test(ua) ||
+    /IEMobile|Opera Mini/i.test(ua) ||
+    (navigator.maxTouchPoints &&
+      navigator.maxTouchPoints > 2 &&
+      /MacIntel/.test(navigator.platform))
+  );
+}
+
 export default function EmailListPage({ status }) {
   const [emails, setEmails] = useState([]);
   const [loading, setLoading] = useState(false);
@@ -37,18 +48,16 @@ export default function EmailListPage({ status }) {
   const fetchEmails = async () => {
     try {
       setLoading(true);
-
       const response = await axios.get(`${API}/emails`, {
         params: {
           page,
           limit: PAGE_SIZE,
           search: search.trim(),
-          status, // fixed per page
+          status,
         },
       });
 
       const result = response.data;
-
       setEmails(result.data || []);
       setPagination({
         total: result.total || 0,
@@ -75,7 +84,6 @@ export default function EmailListPage({ status }) {
     return () => clearTimeout(timer);
   }, [page, search, status]);
 
-  // Reset page when switching pages
   useEffect(() => {
     setPage(1);
     setSearch("");
@@ -94,30 +102,57 @@ export default function EmailListPage({ status }) {
     fetchStats();
   }, []);
 
+  // ---- ACTION 1: Gmail compose (web on desktop, app on mobile) ----
   const handleGmail = async (email) => {
     const toAddress = (email.email || email.emailAddress || "").trim();
-
     if (!toAddress) {
       alert("This record has no email address.");
       return;
     }
 
-    const params = new URLSearchParams({
+    const subject = email.subject || "";
+    const body = email.content || "";
+
+    const webParams = new URLSearchParams({
       view: "cm",
       fs: "1",
       to: toAddress,
-      su: email.subject || "",
-      body: email.content || "",
+      su: subject,
+      body,
     });
+    const webUrl = `https://mail.google.com/mail/u/0/?${webParams.toString()}`;
 
-    const gmailUrl = `https://mail.google.com/mail/u/0/?${params.toString()}`;
+    const appParams = new URLSearchParams({
+      to: toAddress,
+      subject,
+      body,
+    });
+    const appUrl = `googlegmail://co?${appParams.toString()}`;
 
-    const gmailTab = window.open(gmailUrl, "_blank");
-    if (!gmailTab) {
-      alert("Please allow pop-ups for this website.");
-      return;
+    if (isMobileDevice()) {
+      // Try the Gmail app; fall back to web if it doesn't open.
+      const fallbackTimer = setTimeout(() => {
+        window.location.href = webUrl;
+      }, 1200);
+
+      const onVisibility = () => {
+        if (document.hidden) {
+          clearTimeout(fallbackTimer);
+          document.removeEventListener("visibilitychange", onVisibility);
+        }
+      };
+      document.addEventListener("visibilitychange", onVisibility);
+
+      window.location.href = appUrl;
+    } else {
+      const gmailTab = window.open(webUrl, "_blank");
+      if (!gmailTab) {
+        alert("Please allow pop-ups for this website.");
+        return;
+      }
     }
 
+    // Mark as Applied
     if (email.status !== "Applied") {
       setSendingId(email._id);
       try {
@@ -126,7 +161,6 @@ export default function EmailListPage({ status }) {
           { status: "Applied" }
         );
 
-        // If we're on the Not Applied page, remove it from the list.
         if (status === "Not Applied") {
           setEmails((prev) => prev.filter((item) => item._id !== email._id));
         } else {
@@ -144,6 +178,24 @@ export default function EmailListPage({ status }) {
         setSendingId(null);
       }
     }
+  };
+
+  // ---- ACTION 2: Application link redirect (works on mobile + desktop) ----
+  const handleApplyLink = (email) => {
+    const url = (
+      email.applyLink ||
+      email.applicationUrl ||
+      email.url ||
+      ""
+    ).trim();
+
+    if (!url) {
+      alert("This record has no application link.");
+      return;
+    }
+
+    const safeUrl = /^https?:\/\//i.test(url) ? url : `https://${url}`;
+    window.open(safeUrl, "_blank", "noopener,noreferrer");
   };
 
   const goToPage = (newPage) => {
@@ -169,7 +221,6 @@ export default function EmailListPage({ status }) {
 
   return (
     <>
-      {/* STATISTICS */}
       <section className="stats">
         <div className="stat-card">
           <div className="stat-icon total">
@@ -202,7 +253,6 @@ export default function EmailListPage({ status }) {
         </div>
       </section>
 
-      {/* EMAIL TABLE */}
       <section className="email-section">
         <div className="table-header">
           <div>
@@ -273,13 +323,17 @@ export default function EmailListPage({ status }) {
                 emails.map((email, index) => (
                   <tr key={email._id}>
                     <td>{(page - 1) * PAGE_SIZE + index + 1}</td>
+
                     <td className="email-address">
                       {email.email || email.emailAddress}
                     </td>
+
                     <td className="subject">{email.subject}</td>
+
                     <td className="content" title={email.content}>
                       {email.content}
                     </td>
+
                     <td>
                       <span
                         className={`status ${
@@ -291,24 +345,44 @@ export default function EmailListPage({ status }) {
                         {email.status}
                       </span>
                     </td>
+
                     <td>{new Date(email.createdAt).toLocaleDateString()}</td>
+
                     <td>
-                      <button
-                        className="gmail-btn"
-                        title="Open Gmail Compose"
-                        disabled={sendingId === email._id}
-                        onClick={() => handleGmail(email)}
-                      >
-                        {sendingId === email._id ? (
-                          <RefreshCw size={16} className="spin" />
-                        ) : (
-                          <>
-                            <Mail size={17} />
-                            Gmail
-                            <ExternalLink size={13} />
-                          </>
-                        )}
-                      </button>
+                      <div className="action-buttons">
+                        <button
+                          className="gmail-btn"
+                          title="Open Gmail Compose"
+                          disabled={sendingId === email._id}
+                          onClick={() => handleGmail(email)}
+                        >
+                          {sendingId === email._id ? (
+                            <RefreshCw size={16} className="spin" />
+                          ) : (
+                            <>
+                              <Mail size={17} />
+                              Gmail
+                              <ExternalLink size={13} />
+                            </>
+                          )}
+                        </button>
+
+                        <button
+                          className="apply-btn"
+                          title="Open job application page"
+                          disabled={
+                            !(
+                              email.applyLink ||
+                              email.applicationUrl ||
+                              email.url
+                            )
+                          }
+                          onClick={() => handleApplyLink(email)}
+                        >
+                          <ExternalLink size={16} />
+                          Apply
+                        </button>
+                      </div>
                     </td>
                   </tr>
                 ))
