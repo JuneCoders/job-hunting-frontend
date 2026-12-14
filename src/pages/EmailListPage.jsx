@@ -29,6 +29,66 @@ function isMobileDevice() {
   );
 }
 
+// Build the Gmail web compose URL
+function buildGmailWebUrl(email) {
+  const params = new URLSearchParams({
+    view: "cm",
+    fs: "1",
+    to: (email.email || email.emailAddress || "").trim(),
+    su: email.subject || "",
+    body: email.content || "",
+  });
+  return `https://mail.google.com/mail/u/0/?${params.toString()}`;
+}
+
+// Build the Gmail app URL scheme (opens Gmail app with compose pre-filled)
+function buildGmailAppUrl(email) {
+  const params = new URLSearchParams({
+    to: (email.email || email.emailAddress || "").trim(),
+    subject: email.subject || "",
+    body: email.content || "",
+  });
+  return `googlegmail://co?${params.toString()}`;
+}
+
+// Open Gmail compose — app on mobile, web on desktop.
+// On mobile, falls back to web if the app isn't installed.
+function openGmailCompose(email) {
+  const toAddress = (email.email || email.emailAddress || "").trim();
+  if (!toAddress) {
+    alert("This record has no email address.");
+    return false;
+  }
+
+  if (isMobileDevice()) {
+    const webUrl = buildGmailWebUrl(email);
+    const appUrl = buildGmailAppUrl(email);
+
+    const fallbackTimer = setTimeout(() => {
+      window.location.href = webUrl;
+    }, 1200);
+
+    const onVisibility = () => {
+      if (document.hidden) {
+        clearTimeout(fallbackTimer);
+        document.removeEventListener("visibilitychange", onVisibility);
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+
+    window.location.href = appUrl;
+  } else {
+    const webUrl = buildGmailWebUrl(email);
+    const tab = window.open(webUrl, "_blank");
+    if (!tab) {
+      alert("Please allow pop-ups for this website.");
+      return false;
+    }
+  }
+
+  return true;
+}
+
 export default function EmailListPage({ status }) {
   const [emails, setEmails] = useState([]);
   const [loading, setLoading] = useState(false);
@@ -102,86 +162,59 @@ export default function EmailListPage({ status }) {
     fetchStats();
   }, []);
 
-  // ---- ACTION 1: Gmail compose (web on desktop, app on mobile) ----
-  const handleGmail = async (email) => {
-    const toAddress = (email.email || email.emailAddress || "").trim();
-    if (!toAddress) {
-      alert("This record has no email address.");
-      return;
-    }
+  // Shared: mark email as Applied + update local list + refresh stats
+  const markAsApplied = async (email) => {
+    if (email.status === "Applied") return;
 
-    const subject = email.subject || "";
-    const body = email.content || "";
+    setSendingId(email._id);
+    try {
+      const response = await axios.patch(
+        `${API}/emails/${email._id}/status`,
+        { status: "Applied" }
+      );
 
-    const webParams = new URLSearchParams({
-      view: "cm",
-      fs: "1",
-      to: toAddress,
-      su: subject,
-      body,
-    });
-    const webUrl = `https://mail.google.com/mail/u/0/?${webParams.toString()}`;
-
-    const appParams = new URLSearchParams({
-      to: toAddress,
-      subject,
-      body,
-    });
-    const appUrl = `googlegmail://co?${appParams.toString()}`;
-
-    if (isMobileDevice()) {
-      // Try the Gmail app; fall back to web if it doesn't open.
-      const fallbackTimer = setTimeout(() => {
-        window.location.href = webUrl;
-      }, 1200);
-
-      const onVisibility = () => {
-        if (document.hidden) {
-          clearTimeout(fallbackTimer);
-          document.removeEventListener("visibilitychange", onVisibility);
-        }
-      };
-      document.addEventListener("visibilitychange", onVisibility);
-
-      window.location.href = appUrl;
-    } else {
-      const gmailTab = window.open(webUrl, "_blank");
-      if (!gmailTab) {
-        alert("Please allow pop-ups for this website.");
-        return;
-      }
-    }
-
-    // Mark as Applied
-    if (email.status !== "Applied") {
-      setSendingId(email._id);
-      try {
-        const response = await axios.patch(
-          `${API}/emails/${email._id}/status`,
-          { status: "Applied" }
+      if (status === "Not Applied") {
+        setEmails((prev) => prev.filter((item) => item._id !== email._id));
+      } else {
+        setEmails((prev) =>
+          prev.map((item) =>
+            item._id === email._id ? response.data.data : item
+          )
         );
-
-        if (status === "Not Applied") {
-          setEmails((prev) => prev.filter((item) => item._id !== email._id));
-        } else {
-          setEmails((prev) =>
-            prev.map((item) =>
-              item._id === email._id ? response.data.data : item
-            )
-          );
-        }
-
-        fetchStats();
-      } catch (error) {
-        console.error("Status Update Error:", error);
-      } finally {
-        setSendingId(null);
       }
+
+      fetchStats();
+    } catch (error) {
+      console.error("Status Update Error:", error);
+    } finally {
+      setSendingId(null);
     }
   };
 
-  // ---- ACTION 2: Application link redirect (works on mobile + desktop) ----
-  const handleApplyLink = (email) => {
+  // ---- ACTION 1: Gmail button ----
+  // Desktop: Gmail web compose (new tab)
+  // Mobile:  Gmail app compose
+  const handleGmail = async (email) => {
+    const opened = openGmailCompose(email);
+    if (!opened) return;
+
+    await markAsApplied(email);
+  };
+
+  // ---- ACTION 2: Apply button ----
+  // Desktop: open applyLink in a new tab
+  // Mobile:  open Gmail app compose (email, subject, content pre-filled)
+  const handleApplyLink = async (email) => {
+    if (isMobileDevice()) {
+      // Mobile → Gmail app compose with the same pre-filled fields
+      const opened = openGmailCompose(email);
+      if (!opened) return;
+
+      await markAsApplied(email);
+      return;
+    }
+
+    // Desktop → open the job application URL
     const url = (
       email.applyLink ||
       email.applicationUrl ||
@@ -350,6 +383,9 @@ export default function EmailListPage({ status }) {
 
                     <td>
                       <div className="action-buttons">
+                        {/* Gmail button:
+                            Desktop → Gmail web compose
+                            Mobile  → Gmail app compose */}
                         <button
                           className="gmail-btn"
                           title="Open Gmail Compose"
@@ -367,16 +403,13 @@ export default function EmailListPage({ status }) {
                           )}
                         </button>
 
+                        {/* Apply button:
+                            Desktop → job application URL
+                            Mobile  → Gmail app compose (pre-filled) */}
                         <button
                           className="apply-btn"
-                          title="Open job application page"
-                          disabled={
-                            !(
-                              email.applyLink ||
-                              email.applicationUrl ||
-                              email.url
-                            )
-                          }
+                          title="Open Gmail Compose (mobile) or application link (desktop)"
+                          disabled={sendingId === email._id}
                           onClick={() => handleApplyLink(email)}
                         >
                           <ExternalLink size={16} />
